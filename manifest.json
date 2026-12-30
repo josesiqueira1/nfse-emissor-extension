@@ -5,7 +5,7 @@
   "description": "Preenche o rascunho da NFS-e no Emissor Nacional para exportação de serviço (ME/EPP, Simples Nacional). Você revisa e emite.",
   "homepage_url": "https://github.com/thgrcarvalho/nfse-emissor-extension",
   "permissions": ["storage", "activeTab", "scripting", "sidePanel"],
-  "host_permissions": ["https://*.nfse.gov.br/*", "https://olinda.bcb.gov.br/*"],
+  "host_permissions": ["https://*.nfse.gov.br/*"],
   "action": {
     "default_title": "Preencher NFS-e",
     "default_icon": {

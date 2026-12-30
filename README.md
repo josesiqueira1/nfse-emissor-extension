@@ -1,5 +1,10 @@
 # NFS-e Nacional — Preenchimento automático
 
+> **Diferenças deste fork:** não há busca de câmbio (PTAX). Você digita o valor em US$, o
+> valor recebido em R$ (que vira o valor da nota) e a descrição, que já vem como
+> "Desenvolvimento de software AAAA-MM" com o mês anterior ao da competência. O restante
+> da documentação descreve o projeto original. Teste: `npm test`.
+
 [![CI](https://github.com/thgrcarvalho/nfse-emissor-extension/actions/workflows/ci.yml/badge.svg)](https://github.com/thgrcarvalho/nfse-emissor-extension/actions/workflows/ci.yml)
 
 Extensão de navegador (Manifest V3) que **preenche o rascunho da NFS-e** no

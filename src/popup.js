@@ -2,7 +2,7 @@
 const ext = globalThis.browser || globalThis.chrome;
 // Side panel: shows who's logged in, lets you load a client's data from a previously
 // emitted nota (use-once or save-as-default), collects the per-run inputs (competência,
-// USD, câmbio with PTAX auto-fetch), and asks the content script to fill the open page.
+// USD, BRL received, descrição), and asks the content script to fill the open page.
 //
 // Profiles are keyed by CNPJ: saved ones in ext.storage.local; a "use once" override
 // in ext.storage.session. Per-run inputs also live in storage.session, surviving
@@ -105,17 +105,16 @@ async function clearSessionProfile(cnpj) {
 // Default competência: TODAY — the notas are emitted with the emission day as
 // competência (the reference XML carries dCompet = the day it was issued), and a
 // default that differs from what the user typed on the portal now triggers the
-// portal's "os demais dados serão perdidos" dialog. PTAX already walks back to the
-// latest closed bulletin when today's fechamento isn't published yet. The user can
-// still override the field or the picker.
+// portal's "os demais dados serão perdidos" dialog. The user can still override the field
+// or the picker.
 function defaultCompetenciaBR() {
   const now = new Date();
   const p = (n) => String(n).padStart(2, '0');
   return `${p(now.getDate())}/${p(now.getMonth() + 1)}/${now.getFullYear()}`;
 }
 
-// The <input type="date"> value is ISO (yyyy-mm-dd); everything else here (PTAX fetch,
-// fill engine, portal field) uses dd/mm/aaaa. Convert at the boundary.
+// The <input type="date"> value is ISO (yyyy-mm-dd); everything else here (fill
+// engine, portal field) uses dd/mm/aaaa. Convert at the boundary.
 function brToISO(br) {
   const m = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(String(br || '').trim());
   return m ? `${m[3]}-${m[2]}-${m[1]}` : '';
@@ -128,6 +127,7 @@ const getCompetenciaBR = () => $('competencia').value.trim();
 function setCompetencia(br) {
   $('competencia').value = br;
   $('competenciaPicker').value = brToISO(br); // keep the hidden calendar control in sync
+  syncDescricao();
 }
 // Light mask so typed digits render as dd/mm/aaaa regardless of browser locale.
 function maskDate(v) {
@@ -142,6 +142,21 @@ function parseCompetencia(br) {
   const [d, mo, y] = [Number(m[1]), Number(m[2]), Number(m[3])];
   const date = new Date(y, mo - 1, d);
   return date.getFullYear() === y && date.getMonth() === mo - 1 && date.getDate() === d ? date : null;
+}
+
+// The nota bills the work of the month BEFORE the competência (07/01/2027 → 2026-12).
+function defaultDescricao(br) {
+  const d = parseCompetencia(br);
+  if (!d) return '';
+  const prev = new Date(d.getFullYear(), d.getMonth() - 1, 1);
+  return `Desenvolvimento de software ${prev.getFullYear()}-${String(prev.getMonth() + 1).padStart(2, '0')}`;
+}
+let autoDescricao = ''; // last generated text — a descrição the user edited is never overwritten
+function syncDescricao() {
+  const next = defaultDescricao(getCompetenciaBR());
+  if (!next) return; // date still being typed
+  if ($('descricao').value === autoDescricao) $('descricao').value = next;
+  autoDescricao = next;
 }
 
 // Parses a pt-BR (or plain) decimal: '1.234,56' / '1234,56' / '5.1687' / '7.000' → number.
@@ -159,26 +174,11 @@ function num(v) {
   const n = Number(s);
   return Number.isFinite(n) && n >= 0 ? n : 0;
 }
-// Exchange rates never use thousands grouping — without a comma, a dot is always the
-// decimal point ('5.168' is 5.168, NOT 5168). Use this for the câmbio field.
-function numRate(v) {
-  let s = String(v == null ? '' : v)
-    .trim()
-    .replace(/\s+/g, '');
-  if (!s) return 0;
-  if (s.includes(',')) s = s.replace(/\./g, '').replace(',', '.');
-  const n = Number(s);
-  return Number.isFinite(n) && n >= 0 ? n : 0;
-}
-
-function fmtRate(n) {
-  return Number(n).toLocaleString('pt-BR', { minimumFractionDigits: 4, maximumFractionDigits: 4 });
-}
 const fmtUsd = (n) =>
   Number(n).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 function recomputeValor() {
-  const brl = num($('usd').value) * numRate($('cambio').value);
+  const brl = num($('recebido').value);
   $('valorBRL').textContent = brl
     ? brl.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })
     : 'R$ —';
@@ -186,13 +186,14 @@ function recomputeValor() {
 }
 
 function saveState() {
-  // The per-run USD belongs to one client (cnpj/source) — competência and câmbio don't.
+  // The per-run amounts belong to one client (cnpj/source) — competência doesn't.
   ext.storage.session
     .set({
       [STORE_KEY]: {
         competencia: getCompetenciaBR(),
         usd: $('usd').value,
-        cambio: $('cambio').value,
+        recebido: $('recebido').value,
+        descricao: $('descricao').value,
         moeda: activeCurrency.numeric,
         cnpj: runCnpj,
         source: runSource,
@@ -210,22 +211,20 @@ async function loadState() {
 }
 
 // ---- currency (moeda) ---------------------------------------------------------------
-// PTAX serves these 10 currencies daily (auto-câmbio). Keyed by the NFS-e moeda field's
-// ISO-4217 NUMERIC code; alpha = the PTAX/Olinda symbol; symbol = the display label. A
-// moeda code outside this map has no PTAX → manual câmbio.
-const PTAX_CURRENCIES = {
-  840: { alpha: 'USD', symbol: 'US$' },
-  978: { alpha: 'EUR', symbol: '€' },
-  826: { alpha: 'GBP', symbol: '£' },
-  392: { alpha: 'JPY', symbol: '¥' },
-  756: { alpha: 'CHF', symbol: 'CHF' },
-  124: { alpha: 'CAD', symbol: 'CA$' },
-  36: { alpha: 'AUD', symbol: 'AU$' },
-  208: { alpha: 'DKK', symbol: 'DKK' },
-  578: { alpha: 'NOK', symbol: 'NOK' },
-  752: { alpha: 'SEK', symbol: 'SEK' },
+// Display symbols keyed by the NFS-e moeda field's ISO-4217 NUMERIC code.
+const CURRENCY_SYMBOLS = {
+  840: 'US$',
+  978: '€',
+  826: '£',
+  392: '¥',
+  756: 'CHF',
+  124: 'CA$',
+  36: 'AU$',
+  208: 'DKK',
+  578: 'NOK',
+  752: 'SEK',
 };
-const DEFAULT_CURRENCY = { numeric: '840', alpha: 'USD', symbol: 'US$', ptax: true };
+const DEFAULT_CURRENCY = { numeric: '840', symbol: 'US$' };
 
 function currencyForCode(code) {
   // Normalize leading zeros so the ISO code '036' (AUD) matches the map key 36.
@@ -233,10 +232,12 @@ function currencyForCode(code) {
     .trim()
     .replace(/^0+(?=\d)/, '');
   if (!norm) return DEFAULT_CURRENCY;
-  const c = Object.prototype.hasOwnProperty.call(PTAX_CURRENCIES, norm) ? PTAX_CURRENCIES[norm] : null;
-  return c
-    ? { numeric: norm, alpha: c.alpha, symbol: c.symbol, ptax: true }
-    : { numeric: norm, alpha: '', symbol: `moeda ${norm}`, ptax: false };
+  return {
+    numeric: norm,
+    symbol: Object.prototype.hasOwnProperty.call(CURRENCY_SYMBOLS, norm)
+      ? CURRENCY_SYMBOLS[norm]
+      : `moeda ${norm}`,
+  };
 }
 const currencyFor = (profile) =>
   currencyForCode(
@@ -250,64 +251,9 @@ let activeCurrency = DEFAULT_CURRENCY;
 const setCurrencyLabel = () => {
   $('usdCur').textContent = activeCurrency.symbol;
 };
-// Adopt a currency for the form's value/câmbio fields. Returns true when it changed.
 function applyCurrency(cur) {
-  if (cur.numeric === activeCurrency.numeric) return false;
   activeCurrency = cur;
   setCurrencyLabel();
-  return true;
-}
-
-// ---- PTAX (câmbio) by competência date --------------------------------------------
-let rateGen = 0; // discards out-of-date PTAX responses (in-flight fetch vs a newer date)
-
-// The câmbio belongs to the competência it was fetched (or typed) for — when the date
-// changes, drop it and any in-flight fetch, so a stale rate can never price the nota.
-function invalidateRate() {
-  rateGen++;
-  $('cambio').value = '';
-  $('ptaxInfo').className = 'ptax';
-  $('ptaxInfo').textContent = '';
-  $('refreshRate').disabled = false;
-}
-
-async function refreshRate() {
-  clearTimeout(rateTimer); // an explicit/early run cancels a pending debounced duplicate
-  const gen = ++rateGen;
-  const info = $('ptaxInfo');
-  const comp = getCompetenciaBR();
-  if (!parseCompetencia(comp)) {
-    info.className = comp ? 'ptax bad' : 'ptax';
-    info.textContent = comp ? 'Data de competência inválida — use dd/mm/aaaa.' : '';
-    return;
-  }
-  if (!activeCurrency.ptax) {
-    // No daily PTAX for this currency — the user types the câmbio (estrangeira→BRL).
-    info.className = 'ptax';
-    info.textContent = `Sem PTAX para a moeda ${activeCurrency.numeric} no Banco Central — informe o câmbio manualmente.`;
-    $('refreshRate').disabled = true;
-    return;
-  }
-  $('refreshRate').disabled = true;
-  info.className = 'ptax';
-  info.textContent = `Buscando câmbio (PTAX ${activeCurrency.alpha}) no Banco Central…`;
-  try {
-    const r = await window.fetchPtaxCompra(comp, activeCurrency.alpha);
-    if (gen !== rateGen) return; // a newer date/fetch superseded this result
-    $('cambio').value = fmtRate(r.rate); // pt-BR display ('5,1687'); num() parses it back
-    recomputeValor();
-    saveState();
-    info.className = 'ptax ok';
-    info.textContent = r.exact
-      ? `PTAX ${activeCurrency.alpha} de fechamento ${r.cotacaoDateBR}: ${fmtRate(r.rate)}`
-      : `Sem fechamento em ${comp}. Usando ${activeCurrency.alpha} ${r.cotacaoDateBR}: ${fmtRate(r.rate)}`;
-  } catch (e) {
-    if (gen !== rateGen) return;
-    info.className = 'ptax bad';
-    info.textContent = 'Não consegui buscar o câmbio. Informe manualmente. (' + e.message + ')';
-  } finally {
-    if (gen === rateGen) $('refreshRate').disabled = false;
-  }
 }
 
 // ---- views ------------------------------------------------------------------------
@@ -327,7 +273,7 @@ function isPortalUrl(url) {
 // Firefox MV3 treats host_permissions as optional and grants nothing on the
 // about:debugging install path — without the grant the content scripts never inject
 // and tab.url is unreadable. Detect that and offer an in-product request.
-const HOST_ORIGINS = ['https://*.nfse.gov.br/*', 'https://olinda.bcb.gov.br/*'];
+const HOST_ORIGINS = ['https://*.nfse.gov.br/*'];
 async function hasHostPermission() {
   try {
     return await ext.permissions.contains({ origins: [HOST_ORIGINS[0]] });
@@ -558,8 +504,7 @@ async function refreshView() {
       return;
     }
     setProfileInfo(profile, source);
-    const curChanged = applyCurrency(currencyFor(profile));
-    if (curChanged) invalidateRate(); // the old rate priced the old currency
+    applyCurrency(currencyFor(profile));
     if (runCnpj !== loggedCnpj || runSource !== source) {
       // Different client or different profile than the per-run amount belongs to:
       // adopt this profile's reference value instead of carrying a stale amount.
@@ -571,13 +516,6 @@ async function refreshView() {
       saveState();
     }
     recomputeValor();
-    // PTAX currencies auto-fetch; others get the manual-câmbio note. Fetch when the
-    // currency just changed or the câmbio is empty; debounced so the several onUpdated
-    // events of one navigation coalesce into a single PTAX request.
-    if (curChanged || !numRate($('cambio').value)) {
-      clearTimeout(rateTimer);
-      rateTimer = setTimeout(refreshRate, 250);
-    }
     showView('form');
     return;
   }
@@ -783,14 +721,15 @@ function notaCnpj() {
 }
 
 // Adopting a profile (chosen from a nota, saved, reverted, consumed, or auto-switched on
-// a client change) resets the per-run USD to that profile's reference value and records
-// who it belongs to — an amount must never carry across profiles or clients. No profile
+// a client change) resets the per-run USD to that profile's reference value, clears the
+// BRL received and records who they belong to — an amount must never carry across profiles or clients. No profile
 // (or no reference value) clears the field rather than keeping a stale number.
 function adoptProfileUsd(cnpj, profile, source) {
   runCnpj = cnpj || null;
   runSource = source || null;
   const usd = profile && profile.valor && profile.valor.usd;
   $('usd').value = usd ? fmtUsd(usd) : '';
+  $('recebido').value = '';
   recomputeValor();
   saveState();
 }
@@ -923,45 +862,27 @@ $('saveXml').addEventListener('click', async () => {
 });
 
 // ---- per-run inputs + fill --------------------------------------------------------
-let rateTimer = null;
 let statusTabId = null; // aba a que a mensagem de #status se refere (limpa na navegação dela)
 
 $('competencia').addEventListener('input', () => {
   const masked = maskDate($('competencia').value);
   if (masked !== $('competencia').value) $('competencia').value = masked;
   $('competenciaPicker').value = brToISO(masked);
-  invalidateRate(); // the old rate belonged to the old date
-  recomputeValor();
+  syncDescricao();
   saveState();
-  clearTimeout(rateTimer);
-  rateTimer = setTimeout(refreshRate, 600);
 });
 $('competenciaPicker').addEventListener('change', () => {
   const iso = $('competenciaPicker').value;
   if (!iso) return;
   setCompetencia(isoToBR(iso));
-  invalidateRate(); // the old rate belonged to the old date
-  recomputeValor();
   saveState();
-  clearTimeout(rateTimer);
-  rateTimer = setTimeout(refreshRate, 300);
 });
-$('usd').addEventListener('input', () => {
+$('usd').addEventListener('input', saveState);
+$('recebido').addEventListener('input', () => {
   recomputeValor();
   saveState();
 });
-$('cambio').addEventListener('input', () => {
-  // Manual entry wins: cancel any in-flight/pending PTAX fetch so it can't overwrite
-  // what the user typed, and drop the PTAX label — it no longer describes this value.
-  rateGen++;
-  clearTimeout(rateTimer);
-  $('ptaxInfo').className = 'ptax';
-  $('ptaxInfo').textContent = '';
-  $('refreshRate').disabled = false;
-  recomputeValor();
-  saveState();
-});
-$('refreshRate').addEventListener('click', refreshRate);
+$('descricao').addEventListener('input', saveState);
 $('openPortal').addEventListener('click', () => ext.tabs.create({ url: PORTAL_LOGIN }));
 $('goLogin').addEventListener('click', () => ext.tabs.update({ url: PORTAL_LOGIN }));
 for (const b of document.querySelectorAll('.reloadTab')) {
@@ -1056,24 +977,20 @@ $('fill').addEventListener('click', async () => {
     status.textContent = `Informe o valor (${activeCurrency.symbol}) do serviço.`;
     return;
   }
-  const rate = numRate($('cambio').value);
-  if (!rate) {
+  if (!valorBRL) {
     status.className = 'bad';
-    status.textContent = 'Informe o câmbio (PTAX) para calcular o valor.';
+    status.textContent = 'Informe o valor recebido em R$.';
     return;
   }
-  if (rate > 50) {
-    // BRL per 1 unit above ~50 isn't any real currency — almost certainly a missing
-    // decimal or format slip. No fixed lower bound: low-value currencies are legit (JPY
-    // ~0,03), and a too-small câmbio shows up as a too-small valor in the human review.
+  const descricao = $('descricao').value.trim();
+  if (!descricao) {
     status.className = 'bad';
-    status.textContent = `Câmbio fora do esperado (${fmtRate(rate)}) — confira o valor digitado.`;
+    status.textContent = 'Informe a descrição do serviço.';
     return;
   }
   const state = {
     competencia: getCompetenciaBR(),
     usd: num($('usd').value),
-    cambio: rate,
     valorBRL: Math.round(valorBRL * 100) / 100,
   };
   $('fill').disabled = true;
@@ -1106,6 +1023,7 @@ $('fill').addEventListener('click', async () => {
       status.textContent = resolved.msg || 'Falha ao preencher.';
       return;
     }
+    resolved.cfg.servico = { ...resolved.cfg.servico, descricao }; // per-run, not the profile's
     // 2) Inject the engine + profile straight into the MAIN world. The profile never
     //    transits a page-observable channel; the engine exists only during the fill.
     const exec = (async () => {
@@ -1229,18 +1147,12 @@ async function init() {
   if (saved) {
     if (saved.competencia) setCompetencia(saved.competencia);
     if (saved.usd) $('usd').value = saved.usd;
-    if (saved.cambio) $('cambio').value = saved.cambio;
+    if (saved.recebido) $('recebido').value = saved.recebido;
+    if (saved.descricao != null) $('descricao').value = saved.descricao;
     runCnpj = saved.cnpj || null;
     runSource = saved.source || null;
-    // Restore the currency so the first form-view doesn't read a spurious change and
-    // discard a saved câmbio (e.g. a manual rate for a non-PTAX currency).
-    if (saved.moeda) {
-      activeCurrency = currencyForCode(saved.moeda);
-      setCurrencyLabel();
-    }
+    if (saved.moeda) applyCurrency(currencyForCode(saved.moeda));
   }
   recomputeValor();
-  // The form-view branch fetches/notes the câmbio for the active currency; nothing to
-  // fetch when the panel isn't on a wizard page.
   await refreshView();
 }
